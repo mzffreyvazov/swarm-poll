@@ -5,6 +5,7 @@ services:
     image: ${WEB_IMAGE:-bank-tickets:1.0}
     environment:
       REDIS_HOST: redis
+      SERVICE_TIME_SECONDS: "2"
     ports:
       - "8000:5000"
     networks:

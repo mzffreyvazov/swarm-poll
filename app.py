@@ -14,6 +14,7 @@ r = redis.Redis(host=os.getenv("REDIS_HOST", "redis"), port=6379, decode_respons
 HOST = socket.gethostname()  # inside Swarm this is the container ID
 MAX_WINDOWS = 20
 TTL = 5  # a window counts as "open" while its heartbeat is fresh
+SERVICE_TIME = float(os.getenv("SERVICE_TIME_SECONDS", "5"))
 
 _lock = threading.Lock()
 _slot = None
@@ -60,8 +61,14 @@ threading.Thread(target=heartbeat, daemon=True).start()
 def build_state():
     values = r.mget([key(n) for n in range(1, MAX_WINDOWS + 1)])
     served = r.hgetall("served")
+    serving = r.mget([f"serving:{n}" for n in range(1, MAX_WINDOWS + 1)])
     windows = [
-        {"number": n, "container": host, "served": int(served.get(str(n), 0))}
+        {
+            "number": n,
+            "container": host,
+            "served": int(served.get(str(n), 0)),
+            "serving": int(serving[n - 1]) if serving[n - 1] else None,
+        }
         for n, host in enumerate(values, start=1)
         if host
     ]
@@ -70,6 +77,7 @@ def build_state():
         "windows": windows,
         "recent": recent,
         "total": int(r.get("ticket_counter") or 0),
+        "waiting": r.llen("waiting"),
         "me": {"container": HOST},
     }
 
@@ -92,23 +100,56 @@ def api_state():
     return jsonify(build_state())
 
 
+def serve_tickets():
+    while True:
+        try:
+            window = claim_window()
+            if window is None:
+                time.sleep(1)
+                continue
+            item = r.blpop("waiting", timeout=1)
+            if item is None:
+                continue
+            ticket = json.loads(item[1])
+            number = ticket["number"]
+            generation = r.get("queue_generation") or "0"
+            r.set(f"serving:{window}", number)
+            time.sleep(SERVICE_TIME)
+            if r.get("queue_generation") != generation:
+                r.delete(f"serving:{window}")
+                continue
+            pipe = r.pipeline()
+            pipe.hincrby("served", str(window), 1)
+            pipe.lpush("recent", json.dumps({"ticket": number, "window": window}))
+            pipe.ltrim("recent", 0, 7)
+            pipe.delete(f"serving:{window}")
+            pipe.execute()
+        except (redis.RedisError, ValueError, KeyError, json.JSONDecodeError):
+            time.sleep(1)
+
+
+threading.Thread(target=serve_tickets, daemon=True).start()
+
+
 @app.post("/api/ticket")
 def api_ticket():
-    window = claim_window()
     number = r.incr("ticket_counter")
-    pipe = r.pipeline()
-    pipe.hincrby("served", str(window), 1)
-    pipe.lpush("recent", json.dumps({"ticket": number, "window": window}))
-    pipe.ltrim("recent", 0, 7)
-    pipe.execute()
+    r.rpush("waiting", json.dumps({"number": number}))
     state = build_state()
-    state["ticket"] = {"number": number, "window": window, "container": HOST}
+    state["ticket"] = {"number": number, "window": None, "container": HOST}
     return jsonify(state)
 
 
 @app.post("/api/reset")
 def api_reset():
-    r.delete("ticket_counter", "served", "recent")
+    r.delete(
+        "ticket_counter",
+        "served",
+        "recent",
+        "waiting",
+        *[f"serving:{n}" for n in range(1, MAX_WINDOWS + 1)],
+    )
+    r.incr("queue_generation")
     return jsonify(ok=True)
 
 
@@ -173,10 +214,10 @@ PAGE = """<!doctype html>
 <body>
 <main>
   <h1>City Bank ticket desk</h1>
-  <p class="sub">Take a ticket and the next open window serves you. Ticket numbers come from one shared database, so they never repeat, no matter which window you land at.</p>
+  <p class="sub">Take a ticket and join the queue. An open window serves one customer at a time. Ticket numbers come from one shared database, so they never repeat.</p>
 
   <h2 id="wtitle">Open windows</h2>
-  <p class="note">Each window is one running copy of the web service. More windows means more customers served at once.</p>
+  <p class="note">Each window is one running copy of the web service. More windows means more customers can be served at once.</p>
   <section class="windows" id="windows"></section>
 
   <div class="grid">
@@ -186,6 +227,7 @@ PAGE = """<!doctype html>
       <div class="actions">
         <button class="primary" id="take">Take a ticket</button>
         <button class="secondary" id="rush">Send 30 customers</button>
+        <button class="secondary" id="reset">Reset everything</button>
       </div>
       <div class="stub" id="stub"><span class="go">Press "Take a ticket" to get your number.</span></div>
     </section>
@@ -208,14 +250,14 @@ function render(s) {
     <div class="win ${w.number === myWindow ? 'you' : ''}">
       <div class="name">Window ${w.number}</div>
       <div class="count">${w.served}</div>
-      <div class="meta">customers served</div>
+      <div class="meta">${w.serving ? `serving ticket #${w.serving}` : 'available'}</div>
       <div class="cid">container ${w.container}</div>
     </div>`).join('');
   $('total').textContent = s.total;
   $('recent').innerHTML = s.recent.length
     ? s.recent.map(t => `<li><span>Ticket #${t.ticket}</span><span>Window ${t.window}</span></li>`).join('')
     : '<li><span>No customers yet</span><span></span></li>';
-  $('status').textContent = '';
+  $('status').textContent = s.waiting ? `${s.waiting} customer${s.waiting === 1 ? '' : 's'} waiting` : '';
 }
 
 async function call(path, method) {
@@ -227,8 +269,8 @@ async function call(path, method) {
 
 async function take() {
   const s = await call('/api/ticket', 'POST');
-  myWindow = s.ticket.window;
-  $('stub').innerHTML = `<div class="big">Ticket #${s.ticket.number}</div><div class="go">Please go to Window ${s.ticket.window}</div>`;
+  myWindow = null;
+  $('stub').innerHTML = `<div class="big">Ticket #${s.ticket.number}</div><div class="go">Please wait. You are in the queue.</div>`;
   render(s);
 }
 
@@ -243,6 +285,19 @@ $('rush').onclick = async () => {
   try { for (let i = 0; i < 30; i++) { await take(); await new Promise(r => setTimeout(r, 80)); } }
   catch (e) { $('status').textContent = e.message; }
   $('rush').disabled = false;
+};
+$('reset').onclick = async () => {
+  if (!confirm('Reset all tickets and counters?')) return;
+  $('reset').disabled = true;
+  try {
+    await call('/api/reset', 'POST');
+    myWindow = null;
+    $('stub').innerHTML = '<span class="go">Press "Take a ticket" to get your number.</span>';
+    await refresh();
+  } catch (e) {
+    $('status').textContent = e.message;
+  }
+  $('reset').disabled = false;
 };
 
 refresh();
